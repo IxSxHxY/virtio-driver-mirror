@@ -432,6 +432,7 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
 
             DEBUG_INFO("IVSHMEM Debug: DeviceContext = %p, BaseVA = %p", DeviceContext, base_va);
             // --- STEP 1: RESERVE ---
+            // This API can reserve more than 4GB limit of Virtual Memory, therefore use this to reserve first
             status = ZwAllocateVirtualMemory(ZwCurrentProcess(), &base_va, 0, &length, MEM_RESERVE, PAGE_NOACCESS);
 
             if (!NT_SUCCESS(status))
@@ -441,6 +442,8 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
             }
 
             // --- STEP 2: FREE (RELEASE) ---
+            // Then released the VM reserved just now, but still keep the virtual address (since pointer pointed to address) obtained just now
+            // to use later
             SIZE_T regionSize = 0;
             status = ZwFreeVirtualMemory(ZwCurrentProcess(), &base_va, &regionSize, MEM_RELEASE);
 
@@ -451,6 +454,8 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
             }
 
             // --- STEP 3: ALLOCATE MDLS ---
+            // MDL is used to map PA => VA, the required info is PA and the size to be mapped
+            // Here we assigned each PA to MDL
             SIZE_T CHUNK_SIZE = 1ULL * 1024 * 1024 * 1024; // 1GB
             SIZE_T offset = 0;
             PMDL headMdl = NULL;
@@ -465,7 +470,7 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
                 addrSpace.NumberOfBytes = (ULONG)chunkLen;
 
                 PMDL mdl;
-                status = MmAllocateMdlForIoSpace(&addrSpace, 1, &mdl);
+                status = MmAllocateMdlForIoSpace(&addrSpace, 1, &mdl); // Create a new MDL based on info MM_PHYSICAL_ADDRESS_LIST data 
                 if (!NT_SUCCESS(status))
                 {
                     // goto ErrorCleanup;
@@ -487,18 +492,20 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
                 count++;
             }
 
-            PVOID currentTargetVA = base_va; //
-            PMDL curr = headMdl;             //
+            PVOID currentTargetVA = base_va; // Used back previous released VA 
+            PMDL curr = headMdl; 
             ULONG i = 0;
             offset = 0;
 
             while (curr != NULL)
             {
                 SIZE_T thisChunkLen = min(CHUNK_SIZE, length - offset);
+                // MmMapLockedPagesSpecifyCache will map PA (from MDL) to VA we set.
+                // Here we map MDL one by one to VA with offset
                 PVOID mappedChunk = MmMapLockedPagesSpecifyCache(curr,
                                                                  UserMode,
                                                                  cacheType,
-                                                                 currentTargetVA, //
+                                                                 currentTargetVA,
                                                                  FALSE,
                                                                  NormalPagePriority | MdlMappingNoExecute);
 
@@ -513,6 +520,8 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
 
                 if (i < 32)
                 {
+                    // To make sure MDL mapping preserve after this function ended
+                    // If MDL info didn't exist, then PA => VA mapping will also auto deleted by kernel
                     DeviceContext->mdlArray[i] = curr;
                 }
 
@@ -790,7 +799,7 @@ static NTSTATUS ioctl_map_prp_list(const PDEVICE_CONTEXT DeviceContext,
         DEBUG_INFO("[ioctl_map_prp_list] Addr = 0x%llx", paList[i].PhysicalAddress.QuadPart);
     }
 
-    status = MmAllocateMdlForIoSpace(paList, pReq->PageCount, &pMdl);
+    status = MmAllocateMdlForIoSpace(paList, pReq->PageCount, &pMdl); // This API initialize *a* MDL to describe a set of PA (even if its uncontinous)
     if (!NT_SUCCESS(status))
     {
         return status;
@@ -798,9 +807,9 @@ static NTSTATUS ioctl_map_prp_list(const PDEVICE_CONTEXT DeviceContext,
 
     __try
     {
-        userVa = MmMapLockedPagesSpecifyCache(pMdl, UserMode, MmNonCached, NULL, FALSE, NormalPagePriority);
+        userVa = MmMapLockedPagesSpecifyCache(pMdl, UserMode, MmNonCached, NULL, FALSE, NormalPagePriority); // Map a MDL into VA even if MDL have non-continuous PA
 
-        PPRP_MAP_ENTRY pEntry = (PPRP_MAP_ENTRY)ExAllocatePoolWithTag(NonPagedPool, sizeof(PRP_MAP_ENTRY), 'PRPE');
+        PPRP_MAP_ENTRY pEntry = (PPRP_MAP_ENTRY)ExAllocatePoolWithTag(NonPagedPool, sizeof(PRP_MAP_ENTRY), 'PRPE'); // like malloc(), but in kernel space
         if (pEntry)
         {
             pEntry->pMdl = pMdl;
@@ -895,11 +904,11 @@ static NTSTATUS ioctl_unmap_prp_list(const PDEVICE_CONTEXT DeviceContext,
         if (pEntry->UserVa == targetUserVa)
         {
             DEBUG_INFO("[ioctl_unmap_prp_list] Removing UserVA=%p | MdlContext=%p", pEntry->UserVa, pEntry->pMdl);
-            MmUnmapLockedPages(pEntry->UserVa, pEntry->pMdl);
-            IoFreeMdl(pEntry->pMdl);
+            MmUnmapLockedPages(pEntry->UserVa, pEntry->pMdl); // unmap PA => VA mapping
+            IoFreeMdl(pEntry->pMdl); // Free MDL
 
-            RemoveEntryList(curr);
-            ExFreePool(pEntry);
+            RemoveEntryList(curr); 
+            ExFreePool(pEntry); // like free(), but in kernel space
             status = STATUS_SUCCESS;
             break;
         }
