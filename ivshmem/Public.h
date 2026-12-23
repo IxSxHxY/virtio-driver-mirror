@@ -10,6 +10,25 @@ typedef UINT64 IVSHMEM_SIZE;
 #define IVSHMEM_CACHE_CACHED        1
 #define IVSHMEM_CACHE_WRITECOMBINED 2
 
+// IOCTL_IVSHMEM_MAP_PRP_LIST_EX
+#define MAX_PRP_ENTRIES_EX 4096 // Adjustable limit; does not affect struct ABI size
+
+#pragma pack(push, 1)
+
+typedef struct IVSHMEM_PA_RANGE {
+    ULONG64 PhysAddr; // Offset relative to shmem base; must be PAGE_SIZE (4096) aligned
+    ULONG64 Size;     // Must be a non-zero multiple of PAGE_SIZE (4096)
+} IVSHMEM_PA_RANGE, *PIVSHMEM_PA_RANGE;
+
+typedef struct IVSHMEM_MAP_REQUEST_EX {
+    ULONG EntryCount;           // Number of entries following in Ranges
+    ULONG Reserved;             // Reserved for alignment / future flags
+    IVSHMEM_PA_RANGE Ranges[1]; // Variable-length array of PA ranges
+} IVSHMEM_MAP_REQUEST_EX, *PIVSHMEM_MAP_REQUEST_EX;
+
+#pragma pack(pop)
+// IOCTL_IVSHMEM_MAP_PRP_LIST_EX
+
 /*
     This structure is for use with the IOCTL_IVSHMEM_REQUEST_MMAP IOCTL
 */
@@ -46,6 +65,7 @@ typedef struct IVSHMEM_MAP_REQUEST {
     ULONG64 PhysAddrList[MAX_PRP_ENTRIES]; 
     ULONG PageCount;                       
 } IVSHMEM_MAP_REQUEST, *PIVSHMEM_MAP_REQUEST;
+
 
 
 typedef struct IVSHMEM_PRP_MAP_RESPONSE {
@@ -98,3 +118,5 @@ typedef struct IVSHMEM_EVENT
 
 #define IOCTL_IVSHMEM_MAP_PRP_LIST   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_IVSHMEM_UNMAP_PRP_LIST CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IVSHMEM_MAP_PRP_LIST_EX CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+

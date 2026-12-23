@@ -58,6 +58,12 @@ static NTSTATUS ioctl_unmap_prp_list(const PDEVICE_CONTEXT DeviceContext,
                                      const WDFREQUEST Request,
                                      size_t *BytesReturned);
 
+static NTSTATUS ioctl_map_prp_list_ex(const PDEVICE_CONTEXT DeviceContext,
+                                      const size_t InputBufferLength,
+                                      const size_t OutputBufferLength,
+                                      const WDFREQUEST Request,
+                                      size_t *BytesReturned);
+
 NTSTATUS IVSHMEMQueueInitialize(_In_ WDFDEVICE Device)
 {
     WDFQUEUE queue;
@@ -137,6 +143,14 @@ VOID IVSHMEMEvtIoDeviceControl(_In_ WDFQUEUE Queue,
 
         case IOCTL_IVSHMEM_UNMAP_PRP_LIST:
             status = ioctl_unmap_prp_list(deviceContext, InputBufferLength, Request, &bytesReturned);
+            break;
+
+        case IOCTL_IVSHMEM_MAP_PRP_LIST_EX:
+            status = ioctl_map_prp_list_ex(deviceContext,
+                                           InputBufferLength,
+                                           OutputBufferLength,
+                                           Request,
+                                           &bytesReturned);
             break;
     }
 
@@ -442,8 +456,8 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
             }
 
             // --- STEP 2: FREE (RELEASE) ---
-            // Then released the VM reserved just now, but still keep the virtual address (since pointer pointed to address) obtained just now
-            // to use later
+            // Then released the VM reserved just now, but still keep the virtual address (since pointer pointed to
+            // address) obtained just now to use later
             SIZE_T regionSize = 0;
             status = ZwFreeVirtualMemory(ZwCurrentProcess(), &base_va, &regionSize, MEM_RELEASE);
 
@@ -470,7 +484,9 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
                 addrSpace.NumberOfBytes = (ULONG)chunkLen;
 
                 PMDL mdl;
-                status = MmAllocateMdlForIoSpace(&addrSpace, 1, &mdl); // Create a new MDL based on info MM_PHYSICAL_ADDRESS_LIST data 
+                status = MmAllocateMdlForIoSpace(&addrSpace,
+                                                 1,
+                                                 &mdl); // Create a new MDL based on info MM_PHYSICAL_ADDRESS_LIST data
                 if (!NT_SUCCESS(status))
                 {
                     // goto ErrorCleanup;
@@ -492,8 +508,8 @@ static NTSTATUS ioctl_request_mmap(const PDEVICE_CONTEXT DeviceContext,
                 count++;
             }
 
-            PVOID currentTargetVA = base_va; // Used back previous released VA 
-            PMDL curr = headMdl; 
+            PVOID currentTargetVA = base_va; // Used back previous released VA
+            PMDL curr = headMdl;
             ULONG i = 0;
             offset = 0;
 
@@ -799,7 +815,8 @@ static NTSTATUS ioctl_map_prp_list(const PDEVICE_CONTEXT DeviceContext,
         DEBUG_INFO("[ioctl_map_prp_list] Addr = 0x%llx", paList[i].PhysicalAddress.QuadPart);
     }
 
-    status = MmAllocateMdlForIoSpace(paList, pReq->PageCount, &pMdl); // This API initialize *a* MDL to describe a set of PA (even if its uncontinous)
+    status = MmAllocateMdlForIoSpace(paList, pReq->PageCount, &pMdl); // This API initialize *a* MDL to describe a set
+                                                                      // of PA (even if its uncontinous)
     if (!NT_SUCCESS(status))
     {
         return status;
@@ -807,9 +824,17 @@ static NTSTATUS ioctl_map_prp_list(const PDEVICE_CONTEXT DeviceContext,
 
     __try
     {
-        userVa = MmMapLockedPagesSpecifyCache(pMdl, UserMode, MmNonCached, NULL, FALSE, NormalPagePriority); // Map a MDL into VA even if MDL have non-continuous PA
+        userVa = MmMapLockedPagesSpecifyCache(pMdl,
+                                              UserMode,
+                                              MmNonCached,
+                                              NULL,
+                                              FALSE,
+                                              NormalPagePriority); // Map a MDL into VA even if MDL have non-continuous
+                                                                   // PA
 
-        PPRP_MAP_ENTRY pEntry = (PPRP_MAP_ENTRY)ExAllocatePoolWithTag(NonPagedPool, sizeof(PRP_MAP_ENTRY), 'PRPE'); // like malloc(), but in kernel space
+        PPRP_MAP_ENTRY pEntry = (PPRP_MAP_ENTRY)ExAllocatePoolWithTag(NonPagedPool,
+                                                                      sizeof(PRP_MAP_ENTRY),
+                                                                      'PRPE'); // like malloc(), but in kernel space
         if (pEntry)
         {
             pEntry->pMdl = pMdl;
@@ -905,9 +930,9 @@ static NTSTATUS ioctl_unmap_prp_list(const PDEVICE_CONTEXT DeviceContext,
         {
             DEBUG_INFO("[ioctl_unmap_prp_list] Removing UserVA=%p | MdlContext=%p", pEntry->UserVa, pEntry->pMdl);
             MmUnmapLockedPages(pEntry->UserVa, pEntry->pMdl); // unmap PA => VA mapping
-            IoFreeMdl(pEntry->pMdl); // Free MDL
+            IoFreeMdl(pEntry->pMdl);                          // Free MDL
 
-            RemoveEntryList(curr); 
+            RemoveEntryList(curr);
             ExFreePool(pEntry); // like free(), but in kernel space
             status = STATUS_SUCCESS;
             break;
@@ -925,5 +950,191 @@ static NTSTATUS ioctl_unmap_prp_list(const PDEVICE_CONTEXT DeviceContext,
     }
 
     WdfWaitLockRelease(DeviceContext->PrpMapLock);
+    return status;
+}
+
+static NTSTATUS ioctl_map_prp_list_ex(const PDEVICE_CONTEXT DeviceContext,
+                                      const size_t InputBufferLength,
+                                      const size_t OutputBufferLength,
+                                      const WDFREQUEST Request,
+                                      size_t *BytesReturned)
+{
+    NTSTATUS status;
+    PIVSHMEM_MAP_REQUEST_EX pReq = NULL;
+    PIVSHMEM_PRP_MAP_RESPONSE pRes = NULL;
+    MM_PHYSICAL_ADDRESS_LIST stackList[64]; // Use stack for small requests (<= 64 entries, 1 KB)
+    PMM_PHYSICAL_ADDRESS_LIST paList = stackList;
+    BOOLEAN usedPool = FALSE;
+    PMDL pMdl = NULL;
+    PVOID userVa = NULL;
+    size_t InputSize = 0, OutputSize = 0;
+
+    const SIZE_T headerSize = FIELD_OFFSET(IVSHMEM_MAP_REQUEST_EX, Ranges);
+
+    DEBUG_INFO("Inside ioctl_map_prp_list_ex!");
+    *BytesReturned = 0;
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+
+    // 1. Ensure input buffer is large enough to hold the fixed header (EntryCount + Reserved)
+    status = WdfRequestRetrieveInputBuffer(Request, headerSize, (PVOID *)&pReq, &InputSize);
+    DEBUG_INFO("[ioctl_map_prp_list_ex] HeaderSize = %Iu | Retrieved = %Iu", headerSize, InputSize);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    // 2. Validate EntryCount bounds
+    if (pReq->EntryCount == 0 || pReq->EntryCount > MAX_PRP_ENTRIES_EX)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // 3. Safely compute expected buffer size (overflow-protected) and verify exact match
+    SIZE_T entriesBytes = 0;
+    SIZE_T expectedSize = 0;
+    status = RtlSizeTMult(pReq->EntryCount, sizeof(IVSHMEM_PA_RANGE), &entriesBytes);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    status = RtlSizeTAdd(headerSize, entriesBytes, &expectedSize);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    if (InputSize != expectedSize)
+    {
+        DEBUG_INFO("[ioctl_map_prp_list_ex] Invalid input size: expected %Iu, got %Iu", expectedSize, InputSize);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // 4. Determine caller bitness and retrieve output buffer (reuse existing response struct)
+#ifdef _WIN64
+    PIRP irp = WdfRequestWdmGetIrp(Request);
+    const BOOLEAN is32Bit = IoIs32bitProcess(irp);
+    const size_t outputLen = is32Bit ? sizeof(IVSHMEM_PRP_MAP_RESPONSE32) : sizeof(IVSHMEM_PRP_MAP_RESPONSE);
+    const ULONG64 maxTotalBytes = is32Bit ? (256ULL * 1024 * 1024) : (1024ULL * 1024 * 1024);
+#else
+    const size_t outputLen = sizeof(IVSHMEM_PRP_MAP_RESPONSE);
+    const ULONG64 maxTotalBytes = 256ULL * 1024 * 1024;
+#endif
+
+    status = WdfRequestRetrieveOutputBuffer(Request, outputLen, (PVOID *)&pRes, &OutputSize);
+    DEBUG_INFO("[ioctl_map_prp_list_ex] Output Original = %Iu | Retrieved = %Iu", outputLen, OutputSize);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    // 5. Allocate paList from NonPagedPool for > 64 entries to avoid overflowing the 24 KB kernel stack
+    if (pReq->EntryCount > 64)
+    {
+        SIZE_T paListBytes = 0;
+        status = RtlSizeTMult(pReq->EntryCount, sizeof(MM_PHYSICAL_ADDRESS_LIST), &paListBytes);
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+        paList = (PMM_PHYSICAL_ADDRESS_LIST)ExAllocatePoolWithTag(NonPagedPool, paListBytes, 'PRPA');
+        if (!paList)
+        {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        usedPool = TRUE;
+    }
+
+    // 6. Validate alignment and total mapping size limit, then populate paList
+    ULONG64 totalBytes = 0;
+    DEBUG_INFO("[ioctl_map_prp_list_ex] EntryCount = %lu | MaxTotalBytes = %llu", pReq->EntryCount, maxTotalBytes);
+
+    for (ULONG i = 0; i < pReq->EntryCount; i++)
+    {
+        ULONG64 offset = pReq->Ranges[i].PhysAddr;
+        ULONG64 size = pReq->Ranges[i].Size;
+
+        if (size == 0 || (offset % PAGE_SIZE) != 0 || (size % PAGE_SIZE) != 0)
+        {
+            DEBUG_INFO("[ioctl_map_prp_list_ex] Unaligned or zero range [%lu]: offset=0x%llx size=0x%llx", i, offset, size);
+            if (usedPool) ExFreePoolWithTag(paList, 'PRPA');
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        // Prevent totalBytes overflow and enforce per-mapping size cap
+        if (size > maxTotalBytes - totalBytes)
+        {
+            DEBUG_INFO("[ioctl_map_prp_list_ex] Total size exceeds limit (%llu bytes)", maxTotalBytes);
+            if (usedPool) ExFreePoolWithTag(paList, 'PRPA');
+            return STATUS_INVALID_PARAMETER;
+        }
+        totalBytes += size;
+
+        paList[i].PhysicalAddress.QuadPart = DeviceContext->shmemAddr.PhysicalAddress.QuadPart + (LONGLONG)offset;
+        paList[i].NumberOfBytes = (SIZE_T)size;
+        DEBUG_INFO("[ioctl_map_prp_list_ex] [%lu] Addr = 0x%llx | Size = 0x%llx",
+                   i, paList[i].PhysicalAddress.QuadPart, size);
+    }
+
+    // 7. Allocate MDL describing all PA ranges; paList can be freed immediately afterward
+    status = MmAllocateMdlForIoSpace(paList, pReq->EntryCount, &pMdl);
+    if (usedPool)
+    {
+        ExFreePoolWithTag(paList, 'PRPA');
+        paList = NULL;
+    }
+
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    // 8. Map the MDL into UserMode VA and track the entry for later unmapping
+    __try
+    {
+        userVa = MmMapLockedPagesSpecifyCache(pMdl, UserMode, MmNonCached, NULL, FALSE, NormalPagePriority);
+
+        PPRP_MAP_ENTRY pEntry = (PPRP_MAP_ENTRY)ExAllocatePoolWithTag(NonPagedPool, sizeof(PRP_MAP_ENTRY), 'PRPE');
+        if (!pEntry)
+        {
+            MmUnmapLockedPages(userVa, pMdl);
+            IoFreeMdl(pMdl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        pEntry->pMdl = pMdl;
+        pEntry->UserVa = userVa;
+        pEntry->ProcessContext = PsGetCurrentProcess();
+
+        WdfWaitLockAcquire(DeviceContext->PrpMapLock, NULL);
+        InsertTailList(&DeviceContext->PrpMapListHead, &pEntry->ListEntry);
+        WdfWaitLockRelease(DeviceContext->PrpMapLock);
+
+        DEBUG_INFO("[ioctl_map_prp_list_ex] userVa = %p | TotalBytes = %llu", userVa, totalBytes);
+
+#ifdef _WIN64
+        if (is32Bit)
+        {
+            PIVSHMEM_PRP_MAP_RESPONSE32 pRes32 = (PIVSHMEM_PRP_MAP_RESPONSE32)pRes;
+            pRes32->UserVa = PtrToUint(userVa);
+        }
+        else
+#endif
+        {
+            pRes->UserVa = userVa;
+        }
+
+        *BytesReturned = outputLen;
+        status = STATUS_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        status = GetExceptionCode();
+        DEBUG_INFO("[ioctl_map_prp_list_ex] MmMapLockedPagesSpecifyCache exception: 0x%08lx", status);
+        if (pMdl)
+        {
+            IoFreeMdl(pMdl);
+        }
+    }
+
     return status;
 }

@@ -1,7 +1,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <initguid.h>
-
+#include <ntintsafe.h>
 #define IVSHMEM_NONPAGED_POOL NonPagedPoolNx
 
 #include "device.h"
